@@ -19,6 +19,25 @@ export type Options<ReturnType> = {
 	milliseconds: number;
 
 	/**
+	An absolute point in time at which the promise times out, as a Unix timestamp in milliseconds or a `Date`.
+
+	The effective timeout is the smaller of `milliseconds` and the time remaining until `deadline`, so every stage of one operation can share a single deadline: each stage only ever waits for what is left of it, and no stage can give itself a wider window. A deadline that has already passed times out immediately.
+
+	@example
+	```
+	import {setTimeout} from 'node:timers/promises';
+	import pTimeout from 'p-timeout';
+
+	// One deadline for the whole operation, shared by every stage.
+	const deadline = Date.now() + 3000;
+
+	await pTimeout(firstStage(), {milliseconds: 10_000, deadline});
+	await pTimeout(secondStage(), {milliseconds: 10_000, deadline});
+	```
+	*/
+	deadline?: number | Date;
+
+	/**
 	Do something other than rejecting with an error on timeout.
 
 	It takes precedence over `message`, including `message: false`.

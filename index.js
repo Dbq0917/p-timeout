@@ -17,9 +17,16 @@ const getAbortedReason = signal => 'reason' in signal
 // `setTimeout` stores its delay in a 32-bit signed integer, so this is the largest delay it can represent.
 const maximumDelay = (2 ** 31) - 1;
 
-const getOptionsError = (milliseconds, customTimers) => {
+const getOptionsError = (milliseconds, customTimers, deadline) => {
 	if (typeof milliseconds !== 'number' || Math.sign(milliseconds) !== 1) {
 		return new TypeError(`Expected \`milliseconds\` to be a positive number, got \`${milliseconds}\``);
+	}
+
+	if (deadline !== undefined) {
+		const time = deadline instanceof Date ? deadline.getTime() : deadline;
+		if (typeof time !== 'number' || !Number.isFinite(time)) {
+			return new TypeError(`Expected \`deadline\` to be a finite timestamp or a valid \`Date\`, got \`${deadline}\``);
+		}
 	}
 
 	if (typeof customTimers?.setTimeout !== 'function' || typeof customTimers?.clearTimeout !== 'function') {
@@ -30,11 +37,18 @@ const getOptionsError = (milliseconds, customTimers) => {
 export default function pTimeout(promise, options) {
 	const {
 		milliseconds,
+		deadline,
 		fallback,
 		message,
 		customTimers = {setTimeout, clearTimeout},
 		signal,
 	} = options;
+
+	// A `deadline` is shared by every stage of the operation, so a stage only ever waits for what is left of it. Its own `milliseconds` can narrow the wait, never widen it past the deadline.
+	const remaining = deadline === undefined
+		? undefined
+		: (deadline instanceof Date ? deadline.getTime() : deadline) - Date.now();
+	const effectiveMilliseconds = remaining === undefined ? milliseconds : Math.min(milliseconds, remaining);
 
 	let timer;
 	let abortHandler;
@@ -55,37 +69,20 @@ export default function pTimeout(promise, options) {
 			cancelInput();
 		};
 
-		// `input` is a `PromiseLike`, so it may settle during the call to `then`. Anything that has to win over its outcome, an invalid option or an abort the caller already committed to, is therefore decided before it is attached. Otherwise a synchronous thenable settles the wrapper first and buries both.
-		const optionsError = getOptionsError(milliseconds, customTimers);
-
-		try {
-			if (optionsError) {
-				reject(optionsError);
-			} else if (signal?.aborted) {
-				abort();
-			} else if (signal) {
-				// A synchronous thenable can abort the signal and settle during the call to `then`, so attach the listener first to preserve their order. An `AbortSignal` does not replay the event to a listener added later.
-				abortHandler = abort;
-				signal.addEventListener('abort', abortHandler, {once: true});
-			}
-		} finally {
-			// Use .then() instead of async IIFE to preserve stack traces. This also observes the input when it has already lost or the signal cannot take a listener, so its rejection cannot escape as an unhandled rejection that crashes the process and hides the real error. It has to be the only handler on the input, as an extra one costs the input's rejection its caller frames in the stack trace.
-			// eslint-disable-next-line unicorn/prefer-then-catch
-			promise.then(resolve, reject);
-		}
-
-		// A delay that `setTimeout` cannot represent never elapses, so there is nothing to time out. Without this, `setTimeout` silently clamps anything above 2 ** 31 - 1 to 1ms and the timeout fires at once.
-		if (optionsError || signal?.aborted || milliseconds > maximumDelay) {
-			return;
-		}
+		const optionsError = getOptionsError(milliseconds, customTimers, deadline);
 
 		// We create the error outside of `setTimeout` to preserve the stack trace, but only when the timeout can actually reject with it, since capturing a stack trace is expensive and most promises settle first.
-		const timeoutError = fallback || message === false || message instanceof Error
+		const timeoutError = optionsError
+			|| fallback
+			|| message === false
+			|| message instanceof Error
+			|| signal?.aborted
+			|| effectiveMilliseconds > maximumDelay
 			? undefined
-			: new TimeoutError(message ?? `Promise timed out after ${milliseconds} milliseconds`);
+			: new TimeoutError(message ?? `Promise timed out after ${effectiveMilliseconds} milliseconds`);
 
-		// `.call(undefined, ...)` is needed for custom timers to avoid context issues
-		timer = customTimers.setTimeout.call(undefined, () => {
+		// Settles exactly the way the timer callback does, so a deadline that has already passed is indistinguishable from one that just ran out.
+		const settleOnTimeout = () => {
 			if (fallback) {
 				try {
 					resolve(fallback());
@@ -100,7 +97,35 @@ export default function pTimeout(promise, options) {
 
 			// The input timed out even when a fallback takes over, and the readme promises `.cancel()` runs on timeout.
 			cancelInput();
-		}, milliseconds);
+		};
+
+		// `input` is a `PromiseLike`, so it may settle during the call to `then`. Anything that has to win over its outcome, an invalid option, an abort the caller already committed to, or a deadline that has already passed, is therefore decided before it is attached. Otherwise a synchronous thenable settles the wrapper first and buries both.
+		try {
+			if (optionsError) {
+				reject(optionsError);
+			} else if (signal?.aborted) {
+				abort();
+			} else if (effectiveMilliseconds <= 0) {
+				// The shared deadline has already passed, so there is nothing left to wait for: the operation stops at once, at whichever stage it reached.
+				settleOnTimeout();
+			} else if (signal) {
+				// A synchronous thenable can abort the signal and settle during the call to `then`, so attach the listener first to preserve their order. An `AbortSignal` does not replay the event to a listener added later.
+				abortHandler = abort;
+				signal.addEventListener('abort', abortHandler, {once: true});
+			}
+		} finally {
+			// Use .then() instead of async IIFE to preserve stack traces. This also observes the input when it has already lost or the signal cannot take a listener, so its rejection cannot escape as an unhandled rejection that crashes the process and hides the real error. It has to be the only handler on the input, as an extra one costs the input's rejection its caller frames in the stack trace.
+			// eslint-disable-next-line unicorn/prefer-then-catch
+			promise.then(resolve, reject);
+		}
+
+		// A delay that `setTimeout` cannot represent never elapses, so there is nothing to time out. Without this, `setTimeout` silently clamps anything above 2 ** 31 - 1 to 1ms and the timeout fires at once. A deadline that has already passed was settled above, so it arms no timer either.
+		if (optionsError || signal?.aborted || effectiveMilliseconds <= 0 || effectiveMilliseconds > maximumDelay) {
+			return;
+		}
+
+		// `.call(undefined, ...)` is needed for custom timers to avoid context issues
+		timer = customTimers.setTimeout.call(undefined, settleOnTimeout, effectiveMilliseconds);
 	});
 
 	const cancelablePromise = wrappedPromise.finally(() => {

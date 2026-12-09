@@ -992,3 +992,151 @@ test('a `.cancel()` that settles the input synchronously cannot change the outco
 	controller.abort(reason);
 	assert.strictEqual(await captureRejection(aborted), reason);
 });
+
+test('a `deadline` clamps a wider `milliseconds` to what is left of it', async () => {
+	// No stage may give itself a wider window than the shared deadline has left.
+	const {calls, customTimers} = createRecordingTimers();
+	const deadline = Date.now() + 100;
+
+	await assert.rejects(
+		pTimeout(new Promise(() => {}), {milliseconds: 60_000, deadline, customTimers}),
+		TimeoutError,
+	);
+
+	assert.strictEqual(calls.setTimeout.length, 1);
+	assert.ok(inRange(calls.setTimeout[0], {start: 1, end: 100}), `the timer got the remaining ${calls.setTimeout[0]}ms, not the wider window`);
+});
+
+test('a `deadline` later than `milliseconds` does not widen the timeout', async () => {
+	const end = timeSpan();
+	await assert.rejects(
+		pTimeout(delay(5000), {milliseconds: 50, deadline: Date.now() + 60_000}),
+		TimeoutError,
+	);
+
+	assert.ok(inRange(end(), {start: 0, end: 1000}));
+});
+
+test('`milliseconds: Infinity` still honors a `deadline`', async () => {
+	const deadline = Date.now() + 50;
+	await assert.rejects(
+		pTimeout(new Promise(() => {}), {milliseconds: Infinity, deadline}),
+		TimeoutError,
+	);
+});
+
+test('accepts a `Date` as `deadline`', async () => {
+	const deadline = new Date(Date.now() + 50);
+	await assert.rejects(
+		pTimeout(delay(5000), {milliseconds: 60_000, deadline}),
+		TimeoutError,
+	);
+});
+
+test('throws when `deadline` is not a finite timestamp or a valid `Date`', async () => {
+	const invalidDeadlines = [NaN, 'tomorrow', new Date('not a date'), Infinity, null];
+	const errors = await Promise.all(invalidDeadlines.map(async deadline => captureRejection(
+		pTimeout(delay(50), {milliseconds: 100, deadline}),
+	)));
+
+	assert.ok(errors.every(error => error instanceof TypeError), `expected every invalid \`deadline\` to reject with a TypeError, got: ${errors.map(error => error?.constructor.name).join(', ')}`);
+});
+
+test('a `deadline` that has already passed times out immediately', async () => {
+	// Whichever stage the operation reached when its time ran out, it stops there, and the input is cancelled the same as any other timeout.
+	let didCancel = false;
+	const input = createCancelable(() => {
+		didCancel = true;
+	});
+
+	const {calls, customTimers} = createRecordingTimers();
+	await assert.rejects(
+		pTimeout(input, {milliseconds: 10_000, deadline: Date.now() - 1, customTimers}),
+		TimeoutError,
+	);
+
+	assert.ok(didCancel, '`.cancel()` should run, the same as any other timeout');
+	assert.deepEqual(calls.setTimeout, [], 'no timer is armed for a deadline that has already passed');
+});
+
+test('a passed `deadline` wins over a synchronous input resolution', async () => {
+	// The time is already gone, so the stage stops even when its work could settle on the spot, the same rule an already aborted signal follows.
+	await assert.rejects(
+		pTimeout(createSyncThenable(resolve => resolve(fixture)), {milliseconds: 10_000, deadline: Date.now() - 1}),
+		TimeoutError,
+	);
+});
+
+test('sequential stages share one `deadline` and stop wherever it runs out', async () => {
+	const end = timeSpan();
+	const deadline = Date.now() + 300;
+
+	// The first stage burns most of the shared deadline, leaving the second stage less than its own window.
+	await pTimeout(delay(200), {milliseconds: 10_000, deadline});
+	const error = await captureRejection(pTimeout(delay(10_000), {milliseconds: 10_000, deadline}));
+
+	assert.ok(error instanceof TimeoutError);
+	const elapsed = end();
+	assert.ok(inRange(elapsed, {start: 200, end: 5000}), `the operation stopped at the shared deadline, took ${elapsed}ms`);
+});
+
+test('nested stages sharing one `deadline` stop together', async () => {
+	const deadline = Date.now() + 100;
+	const inner = pTimeout(new Promise(() => {}), {milliseconds: 60_000, deadline});
+	const error = await captureRejection(pTimeout(inner, {milliseconds: 60_000, deadline}));
+
+	assert.ok(error instanceof TimeoutError);
+});
+
+test('one shared `deadline` stops a whole batch at the slowest order', async () => {
+	const end = timeSpan();
+	const deadline = Date.now() + 200;
+
+	const results = await Promise.allSettled([
+		pTimeout(delay(50, {value: fixture}), {milliseconds: 60_000, deadline}),
+		// The order that would otherwise drag the whole batch past its deadline.
+		pTimeout(new Promise(() => {}), {milliseconds: 60_000, deadline}),
+		pTimeout(delay(100, {value: fixture}), {milliseconds: 60_000, deadline}),
+	]);
+
+	assert.deepEqual(results.map(({status}) => status), ['fulfilled', 'rejected', 'fulfilled']);
+	assert.ok(results[1].reason instanceof TimeoutError);
+	const elapsed = end();
+	assert.ok(inRange(elapsed, {start: 150, end: 5000}), `the batch stopped at the shared deadline, took ${elapsed}ms`);
+});
+
+test('a `deadline` timeout is told apart from a cancellation', async () => {
+	// A cancellation reports the abort reason, a deadline reports a `TimeoutError`, and the two never blur.
+	const controller = new AbortController();
+	const cancelled = pTimeout(new Promise(() => {}), {
+		milliseconds: 60_000,
+		deadline: Date.now() + 60_000,
+		signal: controller.signal,
+	});
+	controller.abort(new Error('called off'));
+	await assert.rejects(cancelled, {message: 'called off'});
+
+	// The deadline runs out long before this abort would fire, so the stage reports a timeout instead.
+	const later = new AbortController();
+	setTimeout(() => {
+		later.abort(new Error('too late'));
+	}, 5000).unref();
+	await assert.rejects(
+		pTimeout(new Promise(() => {}), {milliseconds: 60_000, deadline: Date.now() + 30, signal: later.signal}),
+		TimeoutError,
+	);
+});
+
+test('a thousand orders each stop at their own deadline, none missed, none late', async () => {
+	const start = Date.now();
+	const results = await Promise.all(Array.from({length: 1000}, async (_, index) => {
+		const deadline = start + 100 + (index % 500);
+		const error = await captureRejection(pTimeout(new Promise(() => {}), {milliseconds: 60_000, deadline}));
+		return {error, lateness: Date.now() - deadline};
+	}));
+
+	assert.strictEqual(results.length, 1000, 'every order got a verdict');
+	assert.ok(results.every(({error}) => error instanceof TimeoutError), 'every order must stop with a `TimeoutError`');
+	const worstLateness = Math.max(...results.map(({lateness}) => Math.abs(lateness)));
+	assert.ok(worstLateness < 5000, `every order must stop within 5 seconds of its deadline, worst was ${worstLateness}ms`);
+});

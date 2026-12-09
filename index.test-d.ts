@@ -42,6 +42,11 @@ pTimeout(delayedPromise(), {milliseconds: 50, customTimers});
 pTimeout(delayedPromise(), {milliseconds: 50, message: 'foo', customTimers});
 pTimeout(delayedPromise(), {milliseconds: 50, message: new Error('error'), customTimers});
 pTimeout(delayedPromise(), {milliseconds: 50, fallback: () => 10});
+pTimeout(delayedPromise(), {milliseconds: 50, deadline: Date.now() + 1000});
+pTimeout(delayedPromise(), {milliseconds: 50, deadline: new Date()});
+pTimeout(delayedPromise(), {milliseconds: 50, deadline: Date.now() + 1000}).then(value => {
+	expectTypeOf(value).toBe<string>();
+});
 
 expectError(pTimeout(delayedPromise(), {
 	milliseconds: 50,
